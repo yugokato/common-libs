@@ -1,18 +1,26 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
-from typing import Any, Literal, TypeAlias
+from typing import Any, Generic, Literal, TypeAlias
 
 from httpx2 import Request as _Request
 from httpx2 import Response as _Response
+
+if sys.version_info >= (3, 13):
+    from typing import TypeVar
+else:
+    from typing_extensions import TypeVar
 
 JSONType: TypeAlias = str | int | float | bool | list["JSONType"] | dict[str, "JSONType"] | None
 
 StreamMode: TypeAlias = Literal["text", "bytes", "line", "raw"]
 _STREAM_MODES: tuple[StreamMode, ...] = ("text", "bytes", "line", "raw")
+
+T = TypeVar("T", default=Any)
 
 
 class Request(_Request):
@@ -42,15 +50,18 @@ class Response(_Response):
 
 
 @dataclass(frozen=True)
-class RestResponse:
-    """Response class that wraps the httpx2 Response object"""
+class RestResponse(Generic[T]):
+    """Response class that wraps the httpx2 Response object
+
+    `T` lets an annotation or a subclass describe the data in `response`. It defaults to `Any`.
+    """
 
     # raw response returned from httpx2 lib
     _response: Response
 
     request_id: str = field(init=False)
     status_code: int = field(init=False)
-    response: Any = field(init=False)
+    response: T | Any = field(init=False)
     response_time: float | None = field(init=False)
     request: Request = field(init=False)
     ok: bool = field(init=False)

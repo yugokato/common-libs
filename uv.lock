@@ -445,6 +445,7 @@ all = [
     { name = "lxml" },
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "redis" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
 client = [
     { name = "beautifulsoup4" },
@@ -452,6 +453,7 @@ client = [
     { name = "lxml" },
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "redis" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
 container = [
     { name = "docker" },
@@ -475,6 +477,7 @@ redis-client = [
 ]
 rest-client = [
     { name = "httpx2", extra = ["http2"] },
+    { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
 
 [package.dev-dependencies]
@@ -528,6 +531,7 @@ requires-dist = [
     { name = "pyyaml", specifier = "~=6.0.2" },
     { name = "redis", marker = "extra == 'redis-client'", specifier = ">=6.2.0" },
     { name = "tabulate", specifier = ">=0.9.0" },
+    { name = "typing-extensions", marker = "python_full_version < '3.13' and extra == 'rest-client'", specifier = ">=4.12" },
 ]
 provides-extras = ["email-client", "postgresql-client", "redis-client", "rest-client", "client", "http3", "container", "containerd", "all"]
 
