@@ -22,6 +22,10 @@ class FakeClock:
             raise AssertionError(f"The clock was read more than {self._max_reads} times. The wait does not end")
         return self._now
 
+    def perf_counter(self) -> float:
+        """Return the current time, like `monotonic()`"""
+        return self.monotonic()
+
     def sleep(self, seconds: float) -> None:
         """Move the clock forward by the given seconds and remember the sleep
 

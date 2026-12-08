@@ -1,8 +1,8 @@
 """Tests for common_libs.clients.rest_client.ext module"""
 
 import errno
-from collections.abc import AsyncIterator, Callable, Iterable
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator, Callable, Generator, Iterable
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx2
@@ -10,12 +10,13 @@ import pytest
 from httpx2 import TransportError
 from pytest_mock import MockFixture
 
-from common_libs.clients.rest_client import RetryPolicy
+from common_libs.clients.rest_client import RetryPolicy, ext
 from common_libs.clients.rest_client.ext import AsyncHTTPClient, SyncHTTPClient
 from common_libs.clients.rest_client.rest_client import AsyncRestClient, RestClient
 from common_libs.clients.rest_client.retry import BackoffStrategy
-from common_libs.clients.rest_client.types import Request, RestResponse
+from common_libs.clients.rest_client.types import Request, RestResponse, StreamMode
 from common_libs.clients.rest_client.utils import get_request_from_exception
+from tests.libs.common.fake_clock import FakeClock
 
 pytestmark = [pytest.mark.unittest]
 
@@ -675,9 +676,7 @@ class TestConnectionResetReconnect:
 def _mock_response(status_code: int, headers: dict[str, str] | None = None) -> httpx2.Response:
     """Build a stream-backed httpx2.Response for a MockTransport handler
 
-    A response built with no explicit `stream=` never gets its `.elapsed` populated, since that comes from
-    the bound stream `Client.send()` reads. A real network response is always stream-backed, so this is what
-    a handler needs to return for the client's own response-time logging to work.
+    The client reads it after the transport returns it, the same way as a response from the network.
 
     :param status_code: HTTP status code.
     :param headers: Response headers, e.g. `Location` for a redirect.
@@ -782,6 +781,159 @@ class TestRequestIdAcrossDispatch:
 
         assert r.request.retried is not None
         assert r.request.retried.request_id == r.request_id
+
+
+class _BodyReadingAuth(httpx2.Auth):
+    """Auth that makes httpx2 read every response body, even for a streaming call"""
+
+    requires_response_body = True
+
+    def auth_flow(self, request: httpx2.Request) -> Generator[httpx2.Request, httpx2.Response]:
+        yield request
+
+
+@pytest.fixture
+def fake_clock(mocker: MockFixture) -> FakeClock:
+    """A clock that replaces the real one in the client module, so that time passes only when a transport sleeps"""
+    clock = FakeClock()
+    mocker.patch.object(ext, "time", new=clock)
+    return clock
+
+
+def _slow_transport(clock: FakeClock, seconds: float) -> httpx2.MockTransport:
+    """Build a transport that takes the given time to return a preloaded response"""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        clock.sleep(seconds)
+        return httpx2.Response(200, json={"a": 1})
+
+    return httpx2.MockTransport(handler)
+
+
+class TestPreloadedResponse:
+    """Tests for responses that a transport returns already read, such as `httpx2.Response(json=...)`"""
+
+    def test_response_time_is_measured_around_the_transport_call(self, fake_clock: FakeClock) -> None:
+        """Test that a preloaded response gets the time spent in the transport as its response time"""
+        transport = _slow_transport(fake_clock, 1.5)
+
+        with RestClient(BASE_URL, retry_policy=None, transport=transport) as client:
+            r = client.get("/data")
+
+        assert r.response == {"a": 1}
+        assert r.response_time == 1.5
+
+    async def test_async_response_time_is_measured_around_the_transport_call(self, fake_clock: FakeClock) -> None:
+        """Test that a preloaded response gets the time spent in the transport as its response time (async)"""
+        transport = _slow_transport(fake_clock, 1.5)
+
+        async with AsyncRestClient(BASE_URL, retry_policy=None, transport=transport) as client:
+            r = await client.get("/data")
+
+        assert r.response == {"a": 1}
+        assert r.response_time == 1.5
+
+    def test_every_redirect_hop_gets_its_own_response_time(self, fake_clock: FakeClock) -> None:
+        """Test that each preloaded response of a redirect chain is timed separately"""
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            if request.url.path == "/old":
+                fake_clock.sleep(0.5)
+                return httpx2.Response(302, headers={"Location": "/new"})
+            fake_clock.sleep(2.0)
+            return httpx2.Response(200, json={})
+
+        with RestClient(
+            BASE_URL, retry_policy=None, follow_redirects=True, transport=httpx2.MockTransport(handler)
+        ) as client:
+            r = client.get("/old")
+
+        elapsed_per_hop = [hop.elapsed for hop in [*r._response.history, r._response]]
+        expected = [timedelta(seconds=0.5), timedelta(seconds=2)]
+        assert elapsed_per_hop == expected, "A redirect hop did not get the time its own transport call took"
+
+    def test_elapsed_time_set_by_the_transport_is_kept(self) -> None:
+        """Test that a transport can set the elapsed time of a preloaded response itself"""
+
+        def handler(request: httpx2.Request) -> httpx2.Response:
+            response = httpx2.Response(200, json={})
+            response.elapsed = timedelta(seconds=5)
+            return response
+
+        with RestClient(BASE_URL, retry_policy=None, transport=httpx2.MockTransport(handler)) as client:
+            r = client.get("/data")
+
+        assert r.response_time == 5.0, "The elapsed time set by the transport was overwritten"
+
+    def test_open_stream_backed_response_has_no_elapsed_time_yet(self) -> None:
+        """Test that a response the client has not read is not given an elapsed time early"""
+        transport = httpx2.MockTransport(lambda request: _mock_response(200))
+
+        with RestClient(BASE_URL, retry_policy=None, transport=transport) as client:
+            with client.stream("GET", "/data") as r:
+                with pytest.raises(RuntimeError, match="elapsed"):
+                    r._response.elapsed
+
+    @pytest.mark.parametrize(
+        ("mode", "expected_chunks"),
+        [("text", ["one\ntwo"]), ("bytes", [b"one\ntwo"]), ("line", ["one", "two"])],
+    )
+    def test_stream_call_yields_a_stream_response(self, mode: StreamMode, expected_chunks: list[str | bytes]) -> None:
+        """Test that a streaming call returns a stream response that can be iterated"""
+        transport = httpx2.MockTransport(lambda request: httpx2.Response(200, content=b"one\ntwo"))
+
+        with RestClient(BASE_URL, retry_policy=None, transport=transport) as client:
+            with client.stream("GET", "/data") as r:
+                assert r.is_stream
+                chunks = list(r.stream(mode))
+
+        assert r.response is None
+        assert r.response_time is None
+        assert chunks == expected_chunks
+
+    async def test_async_stream_call_yields_a_stream_response(self) -> None:
+        """Test that a streaming call returns a stream response that can be iterated (async)"""
+        transport = httpx2.MockTransport(lambda request: httpx2.Response(200, content=b"one\ntwo"))
+
+        async with AsyncRestClient(BASE_URL, retry_policy=None, transport=transport) as client:
+            async with client.stream("GET", "/data") as r:
+                assert r.is_stream
+                lines = [line async for line in r.astream("line")]
+
+        assert r.response is None
+        assert lines == ["one", "two"]
+
+    def test_failed_stream_call_exposes_the_error_data(self) -> None:
+        """Test that a failed streaming call still exposes the error data"""
+        transport = httpx2.MockTransport(lambda request: httpx2.Response(404, json={"error": "not found"}))
+
+        with RestClient(BASE_URL, retry_policy=None, transport=transport) as client:
+            with client.stream("GET", "/data") as r:
+                assert r.is_stream
+
+        assert r.response == {"error": "not found"}
+
+    def test_stream_call_yields_a_stream_response_when_an_auth_read_the_body(self) -> None:
+        """Test that a streaming call returns a stream response even after an auth has read the body"""
+        transport = httpx2.MockTransport(lambda request: httpx2.Response(200, stream=httpx2.ByteStream(b"one\ntwo")))
+
+        with RestClient(BASE_URL, auth=_BodyReadingAuth(), retry_policy=None, transport=transport) as client:
+            with client.stream("GET", "/data") as r:
+                assert r.is_stream
+                lines = list(r.stream("line"))
+
+        assert r.response is None
+        assert lines == ["one", "two"]
+
+    def test_raw_stream_of_a_preloaded_response_is_unavailable(self) -> None:
+        """Test that the raw mode fails for a response whose body was already read, since the raw bytes are gone"""
+        transport = httpx2.MockTransport(lambda request: httpx2.Response(200, json={}))
+
+        with RestClient(BASE_URL, retry_policy=None, transport=transport) as client:
+            with client.stream("GET", "/data") as r:
+                assert r.is_stream
+                with pytest.raises(httpx2.StreamConsumed):
+                    list(r.stream("raw"))
 
 
 async def _async_iter(items: Iterable[str | bytes]) -> AsyncIterator[str | bytes]:
