@@ -10,7 +10,7 @@ import pytest
 from httpx2 import TransportError
 from pytest_mock import MockFixture
 
-from common_libs.clients.rest_client import RetryPolicy, ext
+from common_libs.clients.rest_client import RetryPolicy
 from common_libs.clients.rest_client.ext import AsyncHTTPClient, SyncHTTPClient
 from common_libs.clients.rest_client.rest_client import AsyncRestClient, RestClient
 from common_libs.clients.rest_client.retry import BackoffStrategy
@@ -794,9 +794,11 @@ class _BodyReadingAuth(httpx2.Auth):
 
 @pytest.fixture
 def fake_clock(mocker: MockFixture) -> FakeClock:
-    """A clock that replaces the real one in the client module, so that time passes only when a transport sleeps"""
+    """A clock that replaces the real one where httpx2 times a request, so that time passes only when a transport
+    sleeps
+    """
     clock = FakeClock()
-    mocker.patch.object(ext, "time", new=clock)
+    mocker.patch("httpx2._client.time", new=clock)
     return clock
 
 

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import time
 import traceback
 import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from httpx2 import AsyncClient, TimeoutException, TransportError
@@ -139,22 +138,6 @@ class HTTPClientMixin:
         response.is_stream = stream
         return response
 
-    def _set_preloaded_elapsed(self, response: Response, start: float) -> Response:
-        """Set the elapsed time of a response that the transport returned already read
-
-        httpx2 records the elapsed time when it closes the response stream, which never happens for such a response (as
-        with a mock transport response built with `json=`). An elapsed time the transport set itself is kept.
-
-        :param response: The response the transport just returned.
-        :param start: The clock reading from before the request was handed to the transport.
-        """
-        if response.is_closed:
-            try:
-                response.elapsed
-            except RuntimeError:
-                response.elapsed = timedelta(seconds=time.perf_counter() - start)
-        return response
-
     def _strip_sensitive_headers(self, original: Request, redirected: Request) -> None:
         """Drop a header an auth declared sensitive from a cross-origin redirect
 
@@ -246,16 +229,14 @@ class SyncHTTPClient(HTTPClientMixin, SyncClient):
         return resp
 
     def _send_single_request(self, request: Request) -> Response:
-        """Stamp `request` before it goes on the wire, and time a response that arrives already read
+        """Stamp `request` before it goes on the wire
 
         The one dispatch point every request reaches, including one an auth flow built from scratch rather than passing
-        through `send()`, and the only one that sees a response before anything can read it.
+        through `send()`.
 
         :param request: The request about to be sent.
         """
-        start = time.perf_counter()
-        response = cast(Response, super()._send_single_request(self._modify_request(request)))
-        return self._set_preloaded_elapsed(response, start)
+        return cast(Response, super()._send_single_request(self._modify_request(request)))
 
 
 class AsyncHTTPClient(HTTPClientMixin, AsyncClient):
@@ -305,13 +286,11 @@ class AsyncHTTPClient(HTTPClientMixin, AsyncClient):
         return resp
 
     async def _send_single_request(self, request: Request) -> Response:
-        """Stamp `request` before it goes on the wire, and time a response that arrives already read
+        """Stamp `request` before it goes on the wire
 
         The one dispatch point every request reaches, including one an auth flow built from scratch rather than passing
-        through `send()`, and the only one that sees a response before anything can read it.
+        through `send()`.
 
         :param request: The request about to be sent.
         """
-        start = time.perf_counter()
-        response = cast(Response, await super()._send_single_request(self._modify_request(request)))
-        return self._set_preloaded_elapsed(response, start)
+        return cast(Response, await super()._send_single_request(self._modify_request(request)))
