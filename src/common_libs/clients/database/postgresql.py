@@ -10,7 +10,8 @@ from typing import Any, ParamSpec, TypeVar, cast
 import psycopg
 import tabulate
 from psycopg import ClientCursor, Cursor
-from psycopg.abc import Query
+from psycopg.abc import Buffer, DumperKey, Query
+from psycopg.adapt import PyFormat
 from psycopg.connection import Connection
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
@@ -352,11 +353,41 @@ class PostgreSQLClient:
         return query
 
 
+class SetDumper(psycopg.types.array.ListDumper):
+    """Dumper that stores a set as an array
+
+    The list dumper of psycopg indexes into the value it gets, so each method passes it a list.
+    """
+
+    def get_key(self, obj: set[Any], format: PyFormat) -> DumperKey:
+        """Return the key that identifies the dumper to use for the set
+
+        :param obj: The set to dump
+        :param format: The requested dump format
+        """
+        return super().get_key(list(obj), format)
+
+    def upgrade(self, obj: set[Any], format: PyFormat) -> psycopg.types.array.ListDumper:
+        """Return the dumper for the element type of the set
+
+        :param obj: The set to dump
+        :param format: The requested dump format
+        """
+        return super().upgrade(list(obj), format)
+
+    def dump(self, obj: set[Any]) -> Buffer | None:
+        """Convert the set to the array representation of PostgreSQL
+
+        :param obj: The set to dump
+        """
+        return super().dump(list(obj))
+
+
 def customize_adapters() -> None:
     """Customize psycopg adapters for specific types"""
     # Dumpers
     psycopg.adapters.register_dumper(dict, psycopg.types.json.JsonbDumper)
-    psycopg.adapters.register_dumper(set, psycopg.types.array.ListDumper)
+    psycopg.adapters.register_dumper(set, SetDumper)
 
     # Loaders
     psycopg.adapters.register_loader("uuid", psycopg.types.string.TextLoader)
